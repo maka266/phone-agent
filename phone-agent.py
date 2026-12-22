@@ -4,7 +4,7 @@
 钥匙: 首次运行会问一次 DeepSeek API Key,存在本机用户目录 .deepseek-key.txt,不上传不打印。
 护栏: 付款/发送/删除/转账类动作先停下等人在电脑前确认;最多 30 步。
 """
-import base64, json, os, pathlib, subprocess, sys, time, urllib.request
+import base64, json, os, pathlib, subprocess, sys, time, urllib.error, urllib.request
 
 KEY_FILE = pathlib.Path.home() / ".deepseek-key.txt"
 SHOT = pathlib.Path.home() / "phone-agent-screen.png"
@@ -32,6 +32,21 @@ def screenshot():
     run(["pymobiledevice3", "developer", "dvt", "screenshot", str(SHOT)])
     return base64.b64encode(SHOT.read_bytes()).decode()
 
+class BrainDown(Exception):
+    """脑子调不通(余额/钥匙/网络),带着给人看的说明。"""
+
+def check_balance(key):
+    """开工前先看余额,没钱就别碰手机,免得办一半停在半路。查不到不拦。"""
+    req = urllib.request.Request("https://api.deepseek.com/user/balance",
+        headers={"authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            out = json.loads(r.read())
+    except Exception:
+        return  # 查余额这步失败不等于没钱,交给正式调用去报
+    if out.get("is_available") is False:
+        raise BrainDown("DeepSeek 余额不够了,还没碰手机就停下了。充一点钱(比如 5 元)再喊我,或者换备用脑子。")
+
 def ask_brain(key, task, history, img_b64):
     prompt = f"""你在控制一台 iPhone 完成任务:「{task}」
 已做步骤: {json.dumps(history, ensure_ascii=False)}
@@ -51,8 +66,19 @@ def ask_brain(key, task, history, img_b64):
     req = urllib.request.Request("https://api.deepseek.com/chat/completions",
         data=json.dumps(body).encode(),
         headers={"content-type": "application/json", "authorization": "Bearer " + key})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        out = json.loads(r.read())
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            out = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 402:
+            raise BrainDown("DeepSeek 余额不够了,停下,不再点手机。充一点钱(比如 5 元)再喊我,或者换备用脑子。")
+        if e.code in (401, 403):
+            raise BrainDown("DeepSeek 钥匙被拒了,停下,不再点手机。钥匙可能失效,需要换一把新的。")
+        if e.code == 429:
+            raise BrainDown("DeepSeek 那边太忙(限流),停下,不再点手机。过一会儿再喊我。")
+        raise BrainDown(f"DeepSeek 回了错误 {e.code},停下,不再点手机。")
+    except (urllib.error.URLError, TimeoutError):
+        raise BrainDown("连不上 DeepSeek(网络问题),停下,不再点手机。检查电脑网络后再喊我。")
     text = out["choices"][0]["message"]["content"]
     start, end = text.find("{"), text.rfind("}")
     return json.loads(text[start:end + 1])
@@ -82,9 +108,19 @@ def main():
     task = sys.argv[1]
     key = get_key()
     history = []
+    last_tap, same_tap = None, 0
+    try:
+        check_balance(key)
+    except BrainDown as e:
+        print(e)
+        return
     for step in range(1, 31):
         img = screenshot()
-        a = ask_brain(key, task, history, img)
+        try:
+            a = ask_brain(key, task, history, img)
+        except BrainDown as e:
+            print(e)
+            return
         print(f"第{step}步:", json.dumps(a, ensure_ascii=False))
         if a.get("action") == "done":
             print("完成:", a.get("why"))
@@ -97,6 +133,13 @@ def main():
             ok = input(f"这一步涉及「{why}」,确认执行吗?输入 y 继续: ").strip().lower()
             if ok != "y":
                 print("已停下,没有执行。")
+                return
+        if a.get("action") == "tap":
+            tap = (round(a.get("x", 0) / 50), round(a.get("y", 0) / 50))
+            same_tap = same_tap + 1 if tap == last_tap else 1
+            last_tap = tap
+            if same_tap >= 3:
+                print("同一个位置连点三次还没进展,停下,不再乱点。最后截图在", SHOT)
                 return
         act(a)
         history.append(a)
